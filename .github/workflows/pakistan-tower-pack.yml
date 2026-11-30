@@ -1,0 +1,59 @@
+name: Build Pakistan offline tower pack
+on:
+  workflow_dispatch:
+  push:
+    paths:
+      - '.github/workflows/pakistan-tower-pack.yml'
+permissions:
+  contents: write
+concurrency:
+  group: pakistan-tower-pack
+  cancel-in-progress: false
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install OSM reader
+        run: python -m pip install osmium
+      - name: Download public Pakistan map extract
+        run: curl --fail --location --retry 2 --max-time 600 'https://download.geofabrik.de/asia/pakistan-latest.osm.pbf' -o /tmp/pakistan.osm.pbf
+      - name: Extract tagged communications sites
+        shell: bash
+        run: |
+          mkdir -p data
+          python - <<'PY'
+          import osmium, json, datetime, math
+          rows = []
+          def relevant(t):
+              return t.get('communication:mobile_phone') == 'yes' or t.get('tower:type') == 'communication' or t.get('man_made') == 'communications_tower' or t.get('telecom') == 'antenna'
+          def add(kind, id, lat, lon, tags):
+              if not math.isfinite(lat) or not math.isfinite(lon) or not (-90 <= lat <= 90 and -180 <= lon <= 180):
+                  return
+              rows.append({'key': f'osm:{kind}:{id}', 'lat': round(lat, 6), 'lon': round(lon, 6), 'name': tags.get('name', 'Mapped communications site'), 'operator': tags.get('operator', ''), 'source': 'OpenStreetMap', 'kind': 'site'})
+          class Handler(osmium.SimpleHandler):
+              def node(self, n):
+                  if relevant(n.tags) and n.location.valid():
+                      add('node', n.id, n.location.lat, n.location.lon, n.tags)
+              def way(self, w):
+                  if relevant(w.tags):
+                      pts = [(n.location.lat, n.location.lon) for n in w.nodes if n.location.valid()]
+                      if pts:
+                          add('way', w.id, sum(p[0] for p in pts)/len(pts), sum(p[1] for p in pts)/len(pts), w.tags)
+          Handler().apply_file('/tmp/pakistan.osm.pbf', locations=True, idx='flex_mem')
+          if not rows:
+              raise SystemExit('Empty extract; no pack published')
+          rows.sort(key=lambda x: x['key'])
+          data = {'schema': 'sfpk-osm-pakistan-v1', 'generated_at': datetime.datetime.now(datetime.timezone.utc).isoformat(), 'source': 'https://download.geofabrik.de/asia/pakistan.html', 'license': 'ODbL-1.0', 'count': len(rows), 'sites': rows}
+          with open('data/pakistan-osm-sites.json', 'w', encoding='utf-8') as f:
+              json.dump(data, f, ensure_ascii=False, separators=(',', ':'))
+          print('Mapped communications sites:', len(rows))
+          PY
+      - name: Commit public data pack
+        run: |
+          git config user.name 'github-actions[bot]'
+          git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
+          git add data/pakistan-osm-sites.json
+          git commit -m 'Build Pakistan OSM offline communications-site pack'
+          git push origin HEAD:main

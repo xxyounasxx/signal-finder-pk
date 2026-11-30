@@ -1,0 +1,98 @@
+name: Build historical Pakistan cell pack
+on:
+  workflow_dispatch:
+  push:
+    paths:
+      - '.github/workflows/pakistan-historical-cells.yml'
+permissions:
+  contents: write
+concurrency:
+  group: pakistan-history-pack
+  cancel-in-progress: false
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: main
+          fetch-depth: 0
+      - name: Retrieve archived Mozilla cell export
+        shell: bash
+        run: |
+          python - <<'PY'
+          import urllib.request, urllib.parse, json, subprocess
+          item='MLS_Full_Cell_Export_Final'
+          candidates=[]
+          try:
+              with urllib.request.urlopen('https://archive.org/metadata/'+item, timeout=45) as r:
+                  meta=json.load(r)
+              for f in meta.get('files',[]):
+                  n=f.get('name','')
+                  if n.lower().endswith('.csv.gz') and 'cell' in n.lower():
+                      candidates.append('https://archive.org/download/'+item+'/'+urllib.parse.quote(n))
+          except Exception as e:
+              print('Archive listing unavailable:',e)
+          candidates += ['https://archive.org/download/MLS_Full_Cell_Export_Final/MLS-full-cell-export-final.csv.gz','https://web.archive.org/web/20240504021731id_/https://d2koia3g127518.cloudfront.net/final_export/MLS-full-cell-export-final.csv.gz']
+          for u in dict.fromkeys(candidates):
+              print('Trying',u,flush=True)
+              if subprocess.run(['curl','--fail','--location','--retry','1','--connect-timeout','20','--max-time','420',u,'-o','/tmp/mls.csv.gz']).returncode==0:
+                  if subprocess.run(['gzip','-t','/tmp/mls.csv.gz']).returncode==0:
+                      open('/tmp/mls-source','w').write(u)
+                      break
+          else: raise SystemExit('No complete Mozilla archive retrieved')
+          PY
+      - name: Extract Pakistan MCC 410 records and validate
+        shell: bash
+        run: |
+          mkdir -p data
+          python - <<'PY'
+          import csv,gzip,json,math,collections
+          rows={}
+          with gzip.open('/tmp/mls.csv.gz','rt',encoding='utf-8-sig',newline='') as f:
+              reader=csv.DictReader(f)
+              if not reader.fieldnames or not {'radio','mcc','net','area','cell','lon','lat'}.issubset(reader.fieldnames):
+                  raise SystemExit('Unexpected archive fields: '+str(reader.fieldnames))
+              for r in reader:
+                  if r['mcc']!='410': continue
+                  try:
+                      lat,lon=float(r['lat']),float(r['lon'])
+                      mnc=int(r['net']); radio=r['radio'].upper()
+                      if not math.isfinite(lat) or not math.isfinite(lon) or not (20<lat<40 and 55<lon<85) or radio not in {'GSM','UMTS','LTE','NR','CDMA'}: continue
+                      cell,area=str(int(r['cell'])),str(int(r['area']))
+                      key=(mnc,radio,area,cell,round(lat,5),round(lon,5))
+                      rows[key]=[round(lat,5),round(lon,5),mnc,radio,cell,area]
+                  except (ValueError,TypeError,KeyError): continue
+          cells=list(rows.values())
+          if not cells: raise SystemExit('No Pakistan cells extracted')
+          pack={'schema':'sfpk-mls-pakistan-v1','license':'CC0-1.0','source':open('/tmp/mls-source').read(),'archive_year':2024,'count':len(cells),'cells':cells}
+          with open('data/pakistan-mls-cells.json','w') as f: json.dump(pack,f,separators=(',',':'))
+          print('Pakistan historical cell rows:',len(cells))
+          print('By operator and radio:',dict(collections.Counter((r[2],r[3]) for r in cells)))
+          def km(r):
+              a,b,c,d=map(math.radians,(33.53,71.06,r[0],r[1]))
+              h=math.sin((c-a)/2)**2+math.cos(a)*math.cos(c)*math.sin((d-b)/2)**2
+              return 6371*2*math.asin(min(1,math.sqrt(h)))
+          for radius in [5,10,25]:
+              print('Hangu city reference',radius,'km:',sum(km(r)<=radius for r in cells),'historical cells; Jazz LTE:',sum(km(r)<=radius and r[2] in [1,7] and r[3]=='LTE' for r in cells))
+          PY
+      - name: Retain extracted archive
+        uses: actions/upload-artifact@v4
+        with:
+          name: pakistan-mls-cells
+          path: data/pakistan-mls-cells.json
+      - name: Publish historical data
+        shell: bash
+        run: |
+          git config user.name 'github-actions[bot]'
+          git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
+          git add data/pakistan-mls-cells.json
+          git diff --cached --quiet && exit 0
+          git commit -m 'Publish Pakistan historical Mozilla cell data (CC0)'
+          for attempt in 1 2 3; do
+            git pull --rebase origin main
+            if git push origin HEAD:main; then exit 0; fi
+            sleep 3
+          done
+          exit 1

@@ -1,0 +1,73 @@
+name: Build additional LTE evidence pack
+on:
+  workflow_dispatch:
+  push:
+    paths:
+      - '.github/workflows/pakistan-lte-evidence.yml'
+permissions:
+  contents: write
+concurrency:
+  group: pakistan-lte-evidence
+  cancel-in-progress: false
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: main
+          fetch-depth: 0
+      - name: Query documented public OpenCelliD snapshot
+        shell: bash
+        run: |
+          curl --fail --silent --show-error --max-time 90 'https://play.clickhouse.com/?user=explorer' --data-binary "SELECT lat, lon, net, toString(radio) AS tech, toString(cell) AS cid, toString(area) AS lac, samples, range, toUnixTimestamp(updated) AS seen FROM cell_towers WHERE mcc=410 AND radio='LTE' FORMAT JSONEachRow" -o /tmp/pk-lte.jsonl
+      - name: Validate and compare evidence
+        shell: bash
+        run: |
+          python - <<'PY'
+          import json, math, collections, datetime
+          from pathlib import Path
+          hist=json.load(open('data/pakistan-mls-cells.json'))
+          existing={(int(r[2]),str(r[3]),str(r[4]),str(r[5])) for r in hist['cells']}
+          rows={}
+          for l in open('/tmp/pk-lte.jsonl'):
+              r=json.loads(l)
+              lat,lon=float(r['lat']),float(r['lon'])
+              if not (20<lat<40 and 55<lon<85) or r['tech']!='LTE': continue
+              k=(int(r['net']),r['tech'],str(r['cid']),str(r['lac']))
+              v=[round(lat,6),round(lon,6),k[0],k[1],k[2],k[3],int(r['samples']),int(r['range']),int(r['seen'])]
+              if k not in rows or v[8]>rows[k][8]: rows[k]=v
+          if not rows: raise SystemExit('No usable LTE records returned')
+          cells=list(rows.values())
+          pack={'schema':'sfpk-ocid-lte-archive-v1','license':'CC-BY-SA-4.0','source':'https://clickhouse.com/docs/getting-started/example-datasets/cell-towers','source_data':'OpenCelliD snapshot hosted by ClickHouse','count':len(cells),'cells':cells}
+          Path('data/pakistan-lte-evidence.json').write_text(json.dumps(pack,separators=(',',':')))
+          print('LTE source records:',len(cells))
+          print('Additional identities versus Mozilla:',sum(k not in existing for k in rows))
+          print('Operators:',dict(collections.Counter(r[2] for r in cells)))
+          def km(r):
+              a,b,c,d=map(math.radians,(33.53,71.06,r[0],r[1]))
+              h=math.sin((c-a)/2)**2+math.cos(a)*math.cos(c)*math.sin((d-b)/2)**2
+              return 6371*2*math.asin(min(1,math.sqrt(h)))
+          for radius in [5,10,25,50]:
+              print('Hangu city LTE reference',radius,'km:',sum(km(r)<=radius for r in cells),'Jazz:',sum(km(r)<=radius and r[2] in [1,7] for r in cells))
+          PY
+      - name: Retain data artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: pakistan-lte-evidence
+          path: data/pakistan-lte-evidence.json
+      - name: Publish separately licensed LTE pack
+        shell: bash
+        run: |
+          git config user.name 'github-actions[bot]'
+          git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
+          git add data/pakistan-lte-evidence.json
+          git diff --cached --quiet && exit 0
+          git commit -m 'Publish historical OpenCelliD LTE evidence snapshot'
+          for attempt in 1 2 3; do
+            git pull --rebase origin main
+            if git push origin HEAD:main; then exit 0; fi
+            sleep 3
+          done
+          exit 1
